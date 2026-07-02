@@ -1,0 +1,65 @@
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ── Virtual environment ────────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+ENV/
+
+# ── Environment / secrets ──────────────────────────────────────────────────────
+.env
+*.env
+!.env.example
+
+# ── Runtime data (generated, not committed) ────────────────────────────────────
+data/memory.json
+data/sessions.json
+data/sparse_stats.json
+data/knowledge_graph.json
+data/vector_db/*
+!data/vector_db/.gitkeep
+!data/.gitkeep
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
+logs/*
+!logs/.gitkeep
+
+# ── OS ────────────────────────────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+Thumbs.db
+desktop.ini
+
+# ── IDE ───────────────────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ── Jupyter ───────────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
+*.ipynb
+
+# ── Model weights (large binary files) ────────────────────────────────────────
+*.bin
+*.gguf
+*.safetensors
+models/
+
+# ── Archive ───────────────────────────────────────────────────────────────────
+_archive/

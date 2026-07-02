@@ -1,0 +1,15 @@
+A flight controller is a real-time embedded system.
+
+Important components:
+
+IMU:
+Measures acceleration and rotation.
+
+PID:
+Controls error between desired and actual state.
+
+Sensor fusion:
+Combines multiple sensors to estimate state.
+
+Real-time constraints:
+Control loops must run consistently.
