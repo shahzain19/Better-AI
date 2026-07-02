@@ -26,7 +26,7 @@ os.makedirs(os.path.dirname(SPARSE_STATS_PATH), exist_ok=True)
 
 ALPHA   = 0.2    # EMA smoothing factor
 SKIP_IF = -0.02  # skip module if EMA delta is below this (hurts confidence)
-MIN_OBS =  5     # need at least this many observations before skipping anything
+MIN_OBS =  2     # observations needed before skipping (was 5 — lowered to learn faster)
 
 
 class SparseActivation:

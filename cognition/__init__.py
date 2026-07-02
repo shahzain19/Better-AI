@@ -10,3 +10,4 @@ from cognition.reflection import reflect
 from cognition.sparse import SparseActivation
 from cognition.executor_loop import run_execution_loop
 from cognition.retry import maybe_retry
+from cognition.output_budget import estimate, estimate_from_plan

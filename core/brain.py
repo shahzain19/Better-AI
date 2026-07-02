@@ -1,62 +1,149 @@
 """
-core/brain.py — Low-level inference wrapper.
+core/brain.py — Inference engine (v0.6)
 
 Optimisation stack:
-  1. SHA-256 cache with whitespace-normalized key
-     → same semantic prompt, different spacing = same hit.
-  2. num_predict hard-cap passed to Ollama per call level
-     → model stops the moment it reaches the budget; no runaway generation.
-  3. num_ctx sized to call level (internal=512, simple=1024, complex=4096)
-     → smaller KV-cache = faster per-token; only pay for what you need.
-  4. keep_alive=60m keeps weights in RAM between calls
-     → eliminates the ~2-3s model-load overhead on every turn.
-  5. think_silent never streams — saves the per-token print overhead
-     for all internal sub-calls (router, planner, reasoner, critic, etc.)
+  1. Exact prompt cache (SHA-256, whitespace-normalised)
+     → deterministic sub-calls hit cache on repeated prompts.
+  2. Semantic response cache (cosine similarity on sentence embeddings)
+     → "what is 2+2" and "2+2=?" both hit the same cached answer.
+     → Solves Research Problem 3 / Problem 8.
+  3. Adaptive num_ctx from actual prompt length
+     → allocate the KV-cache window to fit the prompt + output, not a
+        fixed tier bucket. Smaller window = faster per-token fill.
+     → Solves Research Problem 2 (KV cache waste).
+  4. num_predict hard-caps per level → model stops at budget, not whenever.
+  5. keep_alive=60m → no model reload overhead between calls.
+  6. think_silent never streams → no per-token print overhead on sub-calls.
+  7. Streamed calls never served from cache → fixes silent streaming bug.
 """
 
 import hashlib
 import re
+import time
+import numpy as np
 import ollama
+from sentence_transformers import SentenceTransformer
 from config.settings import (
     MODEL_FAST, MODEL_DEEP,
     NUM_THREADS, KEEP_ALIVE,
     NUM_PREDICT, NUM_CTX,
+    EMBED_MODEL,
+    SEMANTIC_CACHE_THRESHOLD,
+    SEMANTIC_CACHE_MAX_ENTRIES,
 )
 
-# ── Shared in-process cache ────────────────────────────────────────────────────
-_cache: dict[str, str] = {}
-_stats = {"calls": 0, "hits": 0, "tokens_saved": 0}
+# ── Exact-match cache ─────────────────────────────────────────────────────────
+_exact_cache: dict[str, str] = {}
+
+# ── Semantic cache ────────────────────────────────────────────────────────────
+# Stores (embedding, prompt, response) tuples.
+# On each silent call: embed the prompt, find cosine-nearest entry.
+# If similarity >= SEMANTIC_CACHE_THRESHOLD → return cached response.
+_sem_encoder: SentenceTransformer | None = None
+_sem_entries: list[dict] = []   # {"emb": np.ndarray, "prompt": str, "resp": str}
+
+def _get_encoder() -> SentenceTransformer:
+    global _sem_encoder
+    if _sem_encoder is None:
+        _sem_encoder = SentenceTransformer(EMBED_MODEL)
+    return _sem_encoder
+
+
+def _sem_embed(text: str) -> np.ndarray:
+    return _get_encoder().encode(text, normalize_embeddings=True)
+
+
+def _sem_lookup(prompt: str) -> str | None:
+    """Return cached response if a semantically similar prompt exists."""
+    if not _sem_entries:
+        return None
+    query_emb = _sem_embed(prompt)
+    best_sim = -1.0
+    best_resp = None
+    for entry in _sem_entries:
+        sim = float(np.dot(query_emb, entry["emb"]))
+        if sim > best_sim:
+            best_sim = sim
+            best_resp = entry["resp"]
+    if best_sim >= SEMANTIC_CACHE_THRESHOLD:
+        return best_resp
+    return None
+
+
+def _sem_store(prompt: str, response: str) -> None:
+    """Store a prompt→response pair in the semantic cache."""
+    if len(_sem_entries) >= SEMANTIC_CACHE_MAX_ENTRIES:
+        _sem_entries.pop(0)  # evict oldest (FIFO)
+    emb = _sem_embed(prompt)
+    _sem_entries.append({"emb": emb, "prompt": prompt, "resp": response})
+
+
+# ── Stats ─────────────────────────────────────────────────────────────────────
+_stats = {
+    "calls": 0, "exact_hits": 0, "sem_hits": 0,
+    "tokens_saved": 0, "total_ms": 0,
+}
 
 
 def _normalize(text: str) -> str:
-    """Collapse whitespace so minor prompt variations hit the cache."""
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _cache_key(model: str, prompt: str) -> str:
+def _exact_key(model: str, prompt: str) -> str:
     norm = _normalize(prompt)
     return hashlib.sha256(f"{model}||{norm}".encode()).hexdigest()
 
 
+# ── Adaptive num_ctx ──────────────────────────────────────────────────────────
+
+def _adaptive_ctx(prompt: str, level: str) -> int:
+    """
+    Compute num_ctx from actual prompt length + expected output tokens.
+    Allocates just enough KV-cache window — no more.
+    Tokens ≈ chars / 3.5 (rough but consistent for English).
+    """
+    prompt_tokens = max(64, len(prompt) // 4)
+    output_tokens = NUM_PREDICT.get(level, 256)
+    needed = prompt_tokens + output_tokens + 64   # 64 token safety margin
+    # Clamp to tier ceiling so we don't exceed what the model supports
+    tier_max = NUM_CTX.get(level, 512)
+    return min(needed, tier_max)
+
+
+# ── System prompt ─────────────────────────────────────────────────────────────
 _SYSTEM = (
-    "You are AeroMind — a lightweight experimental AI. "
-    "You value accuracy, reasoning, efficiency, and first-principles thinking."
+    "You are AeroMind — a precise local AI. "
+    "Be accurate, concise, and flag uncertainty. No padding."
 )
 
+
+# ── Core call ─────────────────────────────────────────────────────────────────
 
 def _call(
     model: str,
     system: str,
     prompt: str,
     stream: bool,
-    level: str = "internal",   # "internal" | "simple" | "medium" | "complex"
+    level: str = "internal",
 ) -> str:
-    key = _cache_key(model, prompt)
+    t0 = time.monotonic()
 
-    if key in _cache:
-        _stats["hits"] += 1
-        _stats["tokens_saved"] += NUM_PREDICT.get(level, 256)
-        return _cache[key]
+    # ── 1. Exact cache (silent calls only) ────────────────────────────────────
+    if not stream:
+        key = _exact_key(model, prompt)
+        if key in _exact_cache:
+            _stats["exact_hits"] += 1
+            _stats["tokens_saved"] += NUM_PREDICT.get(level, 192)
+            return _exact_cache[key]
+
+        # ── 2. Semantic cache (silent calls only) ─────────────────────────────
+        sem_hit = _sem_lookup(prompt)
+        if sem_hit is not None:
+            _stats["sem_hits"] += 1
+            _stats["tokens_saved"] += NUM_PREDICT.get(level, 192)
+            # Promote to exact cache so future identical calls are O(1)
+            _exact_cache[key] = sem_hit
+            return sem_hit
 
     _stats["calls"] += 1
 
@@ -65,19 +152,18 @@ def _call(
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
 
+    ctx = _adaptive_ctx(prompt, level)
+
     options = {
         "num_thread":  NUM_THREADS,
         "keep_alive":  KEEP_ALIVE,
-        "num_predict": NUM_PREDICT.get(level, 256),
-        "num_ctx":     NUM_CTX.get(level, 512),
+        "num_predict": NUM_PREDICT.get(level, 192),
+        "num_ctx":     ctx,
     }
 
     if stream:
         response_stream = ollama.chat(
-            model=model,
-            messages=messages,
-            stream=True,
-            options=options,
+            model=model, messages=messages, stream=True, options=options,
         )
         tokens = []
         for chunk in response_stream:
@@ -86,26 +172,29 @@ def _call(
             tokens.append(token)
         print()
         result = "".join(tokens)
+        # Streamed final answers: don't cache — prompt contains dynamic context
     else:
         response = ollama.chat(
-            model=model,
-            messages=messages,
-            stream=False,
-            options=options,
+            model=model, messages=messages, stream=False, options=options,
         )
         result = response["message"]["content"]
+        # Store in both exact and semantic caches
+        _exact_cache[_exact_key(model, prompt)] = result
+        _sem_store(prompt, result)
 
-    _cache[key] = result
+    _stats["total_ms"] += int((time.monotonic() - t0) * 1000)
     return result
 
 
+# ── Public API ────────────────────────────────────────────────────────────────
+
 def think_fast(prompt: str, level: str = "medium") -> str:
-    """Streamed call for the final user-visible answer."""
+    """Streamed call — user-visible final answer."""
     return _call(MODEL_FAST, _SYSTEM, prompt, stream=True, level=level)
 
 
 def think_silent(prompt: str, level: str = "internal") -> str:
-    """Non-streamed call for all internal sub-tasks."""
+    """Non-streamed call — all internal sub-tasks."""
     return _call(MODEL_FAST, _SYSTEM, prompt, stream=False, level=level)
 
 

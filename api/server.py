@@ -141,7 +141,7 @@ async def chat(req: ChatRequest):
         # ── status events ─────────────────────────────────────────────────────
         yield _sse({"type": "status", "content": "scheduling"})
         plan   = schedule(user_input)
-        budget = decide(plan)
+        budget = decide(plan, question=user_input)
 
         yield _sse({"type": "status", "content": "memory_retrieval"})
         knowledge: list[str] = []
@@ -187,6 +187,7 @@ async def chat(req: ChatRequest):
             memory=knowledge,
             plan=task_plan,
             reasoning=reasoning,
+            session=session_ctx,
         )
         if extra_parts:
             context = context + "\n\n" + "\n\n".join(extra_parts)
@@ -222,16 +223,15 @@ Provide the final answer."""
         # ── post-answer: critic, confidence, reflection, memory ───────────────
         yield _sse({"type": "status", "content": "post_processing"})
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             futures = {}
             if plan["critic"] and budget["critic"]:
                 futures["critic"] = pool.submit(critique, answer)
-            futures["confidence"] = pool.submit(check, answer)
             futures["reflect"] = pool.submit(
                 reflect, user_input, task_plan, reasoning, answer, "", ""
             )
-            critic_out     = futures["critic"].result()     if "critic"     in futures else ""
-            confidence_out = futures["confidence"].result()
+            critic_out     = futures["critic"].result() if "critic" in futures else ""
+            confidence_out = check(answer, critic_out)
             reflection_out = futures["reflect"].result()
 
         # ── memory consolidation ──────────────────────────────────────────────

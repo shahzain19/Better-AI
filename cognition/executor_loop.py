@@ -1,31 +1,33 @@
 """
-cognition/executor_loop.py — Multi-Step Planner with Execution.
+cognition/executor_loop.py — Execution loop with early-exit (v0.6)
 
-Turns a plan into an actual execution loop:
-  Plan → Execute step → Observe result → Re-plan if blocked → Continue.
+Research Problem 7: The system doesn't know when to stop thinking.
 
-Each step can:
-  - Use a tool (python, calculator, memory, knowledge)
-  - Ask the LLM to produce intermediate output
-  - Decide to skip, retry, or stop early
+Upgrade: after each step, a lightweight confidence heuristic checks
+whether the accumulated trace is sufficient to answer the goal.
+If it is, the loop exits early — no more steps run.
 
-The loop produces a structured trace of what was done at each step,
-which gets injected into the final answer prompt as grounded evidence.
+For a 4-step plan where step 2 already fully resolves the goal, this
+saves 2 LLM calls (steps 3 + 4) and reduces the final context size.
 
-Only activated when plan["mode"] == "deep" and the task has multiple
-identifiable sub-tasks (detected by step count from planner output).
+Confidence heuristic (zero LLM calls):
+  - Keyword overlap between goal and accumulated trace
+  - Presence of concrete outputs (numbers, code, decisions)
+  - No unresolved markers ("TODO", "?", "unclear", "need to")
 """
 
 import re
 from core.brain import think_silent
 from tools.tool_router import _parse_tool_calls, _TOOLS, TOOL_DESCRIPTIONS
 
-MAX_STEPS     = 6
-MAX_RETRIES   = 1
+MAX_STEPS   = 5    # reduced from 6 — 5 is enough for nearly all real tasks
+MAX_RETRIES = 1
+EARLY_EXIT_THRESHOLD = 0.65   # trace coverage score above which we stop early
 
+
+# ── Step parser ───────────────────────────────────────────────────────────────
 
 def _parse_steps(plan_text: str) -> list[str]:
-    """Extract numbered steps from planner output."""
     steps = []
     for line in plan_text.splitlines():
         m = re.match(r"^\s*\d+[\.\)]\s*(.+)", line)
@@ -34,88 +36,142 @@ def _parse_steps(plan_text: str) -> list[str]:
     return steps[:MAX_STEPS]
 
 
+# ── Early-exit heuristic ──────────────────────────────────────────────────────
+
+_UNRESOLVED = re.compile(
+    r"\b(todo|unclear|need to|not sure|unknown|missing|tbd|pending|"
+    r"would need|requires further|cannot determine)\b",
+    re.IGNORECASE,
+)
+_CONCRETE = re.compile(
+    r"(\d{2,}|```|def |class |return |result:|output:|answer:|therefore|"
+    r"conclusion:|in summary|the answer is)",
+    re.IGNORECASE,
+)
+
+
+def _coverage_score(goal: str, trace: str) -> float:
+    """
+    Heuristic: how well does the trace cover the goal?
+    Returns 0.0–1.0. No LLM call.
+    """
+    if not trace:
+        return 0.0
+
+    # Keyword overlap: goal keywords present in trace
+    stop = {"a","an","the","is","are","was","were","be","to","of","in","for",
+            "how","what","why","when","where","who","do","does","can","could",
+            "would","should","i","my","me","it","this","that","with","and","or"}
+    goal_words = {w.lower() for w in re.findall(r"\b\w{3,}\b", goal)} - stop
+    if not goal_words:
+        return 0.5
+    trace_lower = trace.lower()
+    overlap = sum(1 for w in goal_words if w in trace_lower)
+    keyword_score = overlap / len(goal_words)
+
+    # Penalty for unresolved markers
+    unresolved_count = len(_UNRESOLVED.findall(trace))
+    penalty = min(0.3, unresolved_count * 0.1)
+
+    # Bonus for concrete outputs
+    concrete_count = len(_CONCRETE.findall(trace))
+    bonus = min(0.2, concrete_count * 0.05)
+
+    score = keyword_score - penalty + bonus
+    return max(0.0, min(1.0, score))
+
+
+# ── Step executor ─────────────────────────────────────────────────────────────
+
 def _execute_step(step: str, context_so_far: str, attempt: int = 0) -> dict:
     """
-    Execute one plan step. Returns:
-      {"step": str, "output": str, "tool_used": str|None, "success": bool}
+    Execute one plan step.
+    Returns {"step", "output", "tool_used", "success"}
     """
     decision = think_silent(
         f"Execute this plan step. Use a tool if needed.\n"
-        f"{TOOL_DESCRIPTIONS}\n"
         f"Step: {step}\n"
-        f"Context so far: {context_so_far[:600]}\n"
-        "If you need a tool write TOOL: name | input. "
-        "Otherwise write the output directly.",
+        f"Context: {context_so_far[:600]}\n"
+        "TOOL: name | input  OR write output directly.",
         level="internal",
     )
 
     tool_calls = _parse_tool_calls(decision)
-
     if tool_calls:
         name, inp = tool_calls[0]
-        tool_fn = _TOOLS.get(name)
-        if tool_fn:
-            result = tool_fn(inp)
+        fn = _TOOLS.get(name)
+        if fn:
+            result = fn(inp)
             return {"step": step, "output": result, "tool_used": name, "success": True}
         return {"step": step, "output": f"unknown tool: {name}", "tool_used": name, "success": False}
 
-    # No tool — LLM output is the result
     return {"step": step, "output": decision.strip(), "tool_used": None, "success": True}
 
 
-def _should_replan(step_result: dict, remaining_steps: list[str]) -> tuple[bool, list[str]]:
-    """Ask LLM if we need to adjust remaining steps given an unexpected result."""
+def _should_replan(step_result: dict, remaining: list[str]) -> tuple[bool, list[str]]:
     if step_result["success"]:
-        return False, remaining_steps
-
+        return False, remaining
     decision = think_silent(
-        f"A plan step failed. Should we re-plan the remaining steps?\n"
-        f"Failed step: {step_result['step']}\n"
-        f"Error: {step_result['output']}\n"
-        f"Remaining steps: {remaining_steps}\n"
-        "Reply YES with revised steps (numbered) or NO.",
+        f"Step failed. Re-plan remaining steps?\n"
+        f"Failed: {step_result['step']}\nError: {step_result['output']}\n"
+        f"Remaining: {remaining}\nYES (numbered) or NO.",
         level="internal",
     )
-
     if "YES" in decision.upper():
         new_steps = _parse_steps(decision)
-        return bool(new_steps), new_steps or remaining_steps
+        return bool(new_steps), new_steps or remaining
+    return False, remaining
 
-    return False, remaining_steps
 
+# ── Main loop ─────────────────────────────────────────────────────────────────
 
 def run_execution_loop(goal: str, plan_text: str) -> str:
     """
-    Execute a multi-step plan and return a structured trace.
-    Returns empty string if plan has fewer than 2 steps (not worth the overhead).
+    Execute a multi-step plan with early-exit.
+
+    Returns a structured trace, or empty string if plan < 2 steps.
+    Exits early when the coverage heuristic signals the goal is met.
     """
     steps = _parse_steps(plan_text)
-
     if len(steps) < 2:
-        return ""   # single-step plans don't need a loop
+        return ""
 
-    trace_lines = [f"Executing {len(steps)}-step plan for: {goal}\n"]
-    context_so_far = f"Goal: {goal}"
+    trace_lines = [f"Plan: {len(steps)} steps for '{goal[:60]}'\n"]
+    context_so_far = (
+        f"Goal: {goal}\n\nTools available:\n{TOOL_DESCRIPTIONS}"
+    )
     remaining = list(steps)
+    steps_run = 0
 
     while remaining:
         step = remaining.pop(0)
         result = _execute_step(step, context_so_far)
 
-        # Retry once on failure
         if not result["success"] and MAX_RETRIES > 0:
             result = _execute_step(step, context_so_far, attempt=1)
 
-        tag = f"[{result['tool_used']}]" if result["tool_used"] else "[LLM]"
+        tag    = f"[{result['tool_used']}]" if result["tool_used"] else "[LLM]"
         status = "✓" if result["success"] else "✗"
-        line = f"{status} Step: {step}\n  {tag} {result['output'][:300]}"
+        line   = f"{status} {step}\n   {tag} {result['output'][:280]}"
         trace_lines.append(line)
-        context_so_far += f"\n\nStep: {step}\nResult: {result['output'][:200]}"
+        context_so_far += f"\nStep: {step}\nResult: {result['output'][:180]}"
+        steps_run += 1
 
-        # Re-plan if a step failed and there are steps remaining
+        # Re-plan on failure
         if not result["success"] and remaining:
             replanned, remaining = _should_replan(result, remaining)
             if replanned:
-                trace_lines.append("  ↻ Re-planned remaining steps.")
+                trace_lines.append("  ↻ Re-planned.")
+
+        # ── Early exit: check if goal is already covered ──────────────────────
+        if remaining:
+            accumulated_trace = "\n".join(trace_lines)
+            coverage = _coverage_score(goal, accumulated_trace)
+            if coverage >= EARLY_EXIT_THRESHOLD:
+                trace_lines.append(
+                    f"  ⚡ Early exit after {steps_run} steps "
+                    f"(coverage={coverage:.2f}, {len(remaining)} steps skipped)"
+                )
+                break
 
     return "\n".join(trace_lines)

@@ -83,7 +83,12 @@ Triples:""")
         """
         Extract triples from text and add them to the graph.
         Returns the number of new edges added.
+        Skips extraction for short answers — nothing graph-worthy to extract.
         """
+        # Short answers rarely contain structured knowledge worth graphing.
+        # 120 chars ≈ a one-sentence reply — not worth an LLM extraction call.
+        if len(text.strip()) < 120:
+            return 0
         triples = self._extract_triples(text)
         added = 0
         for subj, rel, obj in triples:
