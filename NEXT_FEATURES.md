@@ -88,24 +88,30 @@ LLM handles language; solver handles formal verification.
 
 ---
 
-### 12. World Model (`cognition/world_model.py`)
-Maintain a persistent model of the current problem domain —  
-entities, states, relationships, and known facts.  
-Update after each answer. Use during reasoning to simulate outcomes.
+### 12. ✅ World Model (`cognition/world_model.py`)
+Maintain a persistent model of the current problem domain —
+entities (with status tracking), facts, constraints, and domain label.
+Updated after each engineering/coding/science turn via a single internal LLM call (async).
+Injected as a compact `[World Model]` block into prompts when non-empty.
+CLI: type `world model` to inspect. `world reset` to clear for a new project.
+API: `GET /world/model`, `DELETE /world/model`.
 
 ---
 
-### 13. Hierarchical Planning
-Two-level planner: high-level goals decompose into sub-goals,  
-each sub-goal gets its own mini cognitive loop.  
-Enables complex multi-day autonomous workflows.
+### 13. Hybrid Symbolic + Neural Reasoning
+Pair the LLM with a symbolic solver (Z3, Prolog fragment) for tasks with hard constraints  
+(scheduling, logic puzzles, constraint satisfaction).  
+LLM handles language; solver handles formal verification.
 
 ---
 
-### 14. Adaptive Reasoning Depth
-Track per-query: reasoning steps used vs. answer quality.  
-Over time, learn the minimum reasoning depth needed for each task category.  
-Trade off quality for speed intelligently.
+### 14. ✅ Adaptive Reasoning Depth (`cognition/adaptive_depth.py`)
+Tracks per (category, complexity_bucket): steps used vs confidence vs retry rate.
+Over time, learns the minimum step count needed to hit the confidence target.
+Recommends capped `max_steps` to the executor loop — never wastes budget on steps history shows aren't needed.
+Can learn to skip the plan→exec pipeline entirely for simple buckets.
+CLI: type `depth report`. API: `GET /depth/report`.
+Persists to `data/adaptive_depth.json`.
 
 ---
 
@@ -124,7 +130,7 @@ Periodically fine-tune a LoRA adapter on top of the base model using `unsloth` o
 | `logs/session_log.jsonl` | Append-only JSONL log of every turn with timings |
 | `config/profiles.yaml` | User-editable YAML for scheduler profiles and budgets |
 | `Dockerfile` | Containerised deployment with Ollama sidecar |
-| `monitor.py` | Live dashboard showing cache hit rate, avg latency, memory size |
+| ✅ `monitor.py` | Live dashboard: cache hit rate, avg latency, memory size, sparse stats, depth stats |
 
 ---
 
@@ -135,6 +141,6 @@ Periodically fine-tune a LoRA adapter on top of the base model using `unsloth` o
 | v0.2 | ✅ Restructured architecture, parallel planner/reasoner, inference cache |
 | v0.3 | ✅ Knowledge graph + reflection loop + tool use + session memory + API |
 | v0.4 | ✅ Sparse activation + sleep cycle + execution loop + retry + identity + speed optimisations |
-| v0.5 | Tier 3: Hybrid symbolic reasoning + world model |
-| v0.6 | Hierarchical planning + adaptive reasoning depth |
+| v0.5 | ✅ World model + adaptive depth + dynamic model routing + API parity + monitor dashboard |
+| v0.6 | Tier 3: Hybrid symbolic reasoning + hierarchical planning |
 | v1.0 | Local fine-tuning adapter (LoRA self-improvement) |

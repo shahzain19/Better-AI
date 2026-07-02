@@ -1,5 +1,5 @@
 """
-core/brain.py — Inference engine (v0.6)
+core/brain.py — Inference engine (v0.7)
 
 Optimisation stack:
   1. Exact prompt cache (SHA-256, whitespace-normalised)
@@ -15,6 +15,13 @@ Optimisation stack:
   5. keep_alive=60m → no model reload overhead between calls.
   6. think_silent never streams → no per-token print overhead on sub-calls.
   7. Streamed calls never served from cache → fixes silent streaming bug.
+  8. Dynamic model routing (v0.7)
+     → think_fast routes to MODEL_DEEP for "complex" level if a distinct
+        deep model is configured in settings. think_silent always uses
+        MODEL_FAST — sub-calls are cheap by design and don't need a large model.
+     → Solves Research Problem R4 (most prompts don't need a huge model)
+        by applying the inverse: hard problems can use a bigger model when
+        one is available, while simple/internal calls stay on the fast model.
 """
 
 import hashlib
@@ -189,12 +196,20 @@ def _call(
 # ── Public API ────────────────────────────────────────────────────────────────
 
 def think_fast(prompt: str, level: str = "medium") -> str:
-    """Streamed call — user-visible final answer."""
-    return _call(MODEL_FAST, _SYSTEM, prompt, stream=True, level=level)
+    """
+    Streamed call — user-visible final answer.
+    Routes to MODEL_DEEP for complex-level tasks if a distinct deep model
+    is configured. Falls back to MODEL_FAST if they are the same.
+    """
+    model = MODEL_DEEP if (level == "complex" and MODEL_DEEP != MODEL_FAST) else MODEL_FAST
+    return _call(model, _SYSTEM, prompt, stream=True, level=level)
 
 
 def think_silent(prompt: str, level: str = "internal") -> str:
-    """Non-streamed call — all internal sub-tasks."""
+    """
+    Non-streamed call — all internal sub-tasks.
+    Always uses MODEL_FAST regardless of level — sub-calls are cheap by design.
+    """
     return _call(MODEL_FAST, _SYSTEM, prompt, stream=False, level=level)
 
 

@@ -125,18 +125,26 @@ def _should_replan(step_result: dict, remaining: list[str]) -> tuple[bool, list[
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
 
-def run_execution_loop(goal: str, plan_text: str) -> str:
+def run_execution_loop(goal: str, plan_text: str, max_steps_override: int | None = None) -> str:
     """
     Execute a multi-step plan with early-exit.
 
     Returns a structured trace, or empty string if plan < 2 steps.
     Exits early when the coverage heuristic signals the goal is met.
+
+    max_steps_override: if provided, caps the number of steps run.
+    This is set by adaptive_depth.py which learns the minimum needed
+    per (category, question_complexity) bucket.
     """
     steps = _parse_steps(plan_text)
     if len(steps) < 2:
         return ""
 
-    trace_lines = [f"Plan: {len(steps)} steps for '{goal[:60]}'\n"]
+    # Apply adaptive depth cap
+    effective_max = max_steps_override if max_steps_override is not None else MAX_STEPS
+    steps = steps[:effective_max]
+
+    trace_lines = [f"Plan: {len(steps)} steps for '{goal[:60]}' (budget={effective_max})\n"]
     context_so_far = (
         f"Goal: {goal}\n\nTools available:\n{TOOL_DESCRIPTIONS}"
     )

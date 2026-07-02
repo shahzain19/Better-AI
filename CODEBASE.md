@@ -1,6 +1,6 @@
 # AeroMind — Full Codebase Reference
 
-**Version:** 0.7 (in-progress)
+**Version:** 0.9 (in-progress)
 **Model:** Qwen2.5 1.5B via Ollama (local, CPU)
 **Stack:** Python 3.11+, ChromaDB, sentence-transformers, networkx, FastAPI
 
@@ -34,33 +34,36 @@ AeroMind is a local cognitive AI architecture designed around one principle: **i
 ```
 User Input
     │
-    ├─► fast_path.py        Zero-LLM: arithmetic, time, KG lookup
+    ├─► fast_path.py        Zero-LLM: symbolic solver → time → KG lookup
+    │       └─► symbolic.py     AST arithmetic, equations, units, dates, constraints
     │
     ├─► router.py           Zero-LLM: keyword classifier → category
     ├─► scheduler.py        Picks which modules to activate
+    ├─► request_queue.py    Priority-orders concurrent requests (fast before deep)
     ├─► token_budget.py     Estimates output tokens before generation
     │
     ├─► prefetch.py         Parallel: vector recall + KG + session (before LLM)
     │
     ├─► reasoner.py         LLM: structured task decomposition
     ├─► planner.py          LLM: numbered execution plan (uses reasoner output)
-    ├─► executor_loop.py    LLM: step-by-step execution, early-exit
+    ├─► executor_loop.py    LLM: step-by-step execution, early-exit, adaptive depth
+    ├─► adaptive_depth.py   Zero-LLM: learns min steps per (category, complexity)
     ├─► tool_router.py      Keyword-first tool dispatch
     │
-    ├─► context.py          Deterministic priority-ranked truncation
-    ├─► brain.py            LLM call: streamed final answer
+    ├─► context.py          Relevance-scored sentence selection + cross-section dedup
+    ├─► draft_refine.py     Silent draft → coverage gate → stream or refine
+    ├─► brain.py            LLM call: streamed answer (routes to MODEL_DEEP for complex)
     │
     ├─► critic.py           LLM: structured self-review (parallel)
     ├─► confidence.py       LLM: 3-axis score (parallel)
     ├─► reflection.py       LLM: memory-optimised summary (parallel)
     ├─► retry.py            Conditional re-answer targeting weakest axis
     │
-    └─► async_writer.py     Fire-and-forget: session, vector, KG, log
+    ├─► world_model.py      Zero-LLM: persistent domain state (entities/facts/constraints)
+    ├─► sparse.py           Zero-LLM: learns which modules help per category
+    │
+    └─► async_writer.py     Fire-and-forget: session, vector, KG, world model, log
 ```
-
----
-
-## Turn Flow
 
 ### Fast path (arithmetic / time / KG definition)
 ```
@@ -97,8 +100,8 @@ LLM calls: 4–9 (exec loop steps can early-exit)
 The inference engine. Every LLM call in the system goes through here.
 
 **Key functions:**
-- `think_fast(prompt, level)` — streamed call, user-visible output
-- `think_silent(prompt, level)` — non-streamed, all internal sub-calls
+- `think_fast(prompt, level)` — streamed call, user-visible output. Routes to `MODEL_DEEP` for `complex`-level tasks if a distinct model is configured in `settings.py`. Falls back to `MODEL_FAST` if they are the same (current default). Solves R4.
+- `think_silent(prompt, level)` — non-streamed, all internal sub-calls. Always uses `MODEL_FAST` — sub-calls are cheap by design.
 - `cache_stats()` — returns hit counts and tokens saved
 
 **Caching layers:**
@@ -284,6 +287,45 @@ Confidence-gated retry. One retry maximum. Never retries simple/fast tasks.
 
 ---
 
+#### `cognition/world_model.py`
+Persistent domain state model. Tier 3 implementation. Solves R12 / the "starts from zero" problem at the domain level.
+
+**What it tracks:**
+- **Entities** — named things the user is working with, with status (`mentioned`, `designing`, `decided`, `complete`) and notes
+- **Facts** — established truths from this session's answers
+- **Constraints** — limits/requirements mentioned by user
+- **Domain** — inferred topic area (e.g. "distributed systems")
+
+**`WorldModelManager.get_context()`** — returns a compact `[World Model]` block injected into prompts before answering. Returns empty string when model is empty (no overhead on fresh sessions).
+
+**`WorldModelManager.update(question, answer, category)`** — extracts world model updates after each turn via a single internal LLM call. Only runs for `engineering/coding/science` categories (general/creative don't build domain state). Fired async via `async_writer.py`.
+
+**`WorldModelManager.reset()`** — clears the model (new project/domain).
+
+Hard caps: 20 entities, 30 facts, 15 constraints — keeps context injection lean.
+Persisted to `data/world_model.json`.
+
+---
+
+#### `cognition/adaptive_depth.py`
+Learns the minimum execution depth needed per (category, complexity bucket). Tier 3 implementation. Solves R14 / R10 at the execution level.
+
+**Complexity buckets (zero LLM):**
+- `simple` — ≤8 words
+- `multi` — multi-part signal patterns (`compare`, `also`, `list all ways`)
+- `medium` — ≤15 words
+- `complex` — everything else
+
+**`AdaptiveDepth.recommend(category, question)`** — returns recommended `max_steps` for the executor loop. After `MIN_OBS=3` observations, caps steps at `avg_steps_historically_used + 1`. Falls back to `MAX_STEPS=5` while learning.
+
+**`AdaptiveDepth.should_skip_plan(category, question)`** — returns `True` if this bucket historically gets good confidence without a plan at all (avg steps < 1.5, conf ≥ 68, no retries). Skips the entire plan→exec pipeline.
+
+**`AdaptiveDepth.record(category, question, steps_used, confidence, retried)`** — records outcome for EMA update.
+
+Persisted to `data/adaptive_depth.json`.
+
+---
+
 #### `cognition/context.py`
 Priority-ranked deterministic context assembly. Zero LLM calls. Replaced the old LLM compression approach.
 
@@ -421,8 +463,8 @@ FastAPI streaming REST interface.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/health` | Liveness + cache stats |
-| POST | `/chat` | Full cognitive loop, SSE streaming |
+| GET | `/health` | Liveness + cache stats + world model stats |
+| POST | `/chat` | Full cognitive loop, SSE streaming (v0.8: full feature parity with main.py) |
 | POST | `/chat/simple` | Direct LLM, no pipeline |
 | GET | `/memory` | Recent log entries |
 | GET | `/graph/stats` | KG node/edge counts |
@@ -432,12 +474,12 @@ FastAPI streaming REST interface.
 | POST | `/memory/sleep` | Trigger consolidation manually |
 | GET | `/sparse/report` | Sparse activation stats |
 | GET | `/identity/history` | Past session summaries |
+| GET | `/world/model` | Current world model (entities, facts, constraints) |
+| DELETE | `/world/model` | Reset world model (new project/domain) |
+| GET | `/depth/report` | Adaptive depth stats per (category, complexity) |
+| GET | `/monitor` | All stats as JSON (same as `python monitor.py --json`) |
 
-**SSE event types:** `status`, `token`, `done`, `meta`, `error`
-
-**`_stream_tokens(prompt)`** — runs Ollama in a thread, queues tokens through `asyncio.Queue`, yields SSE events.
-
-**Note:** The API server has diverged slightly from `main.py` — it still uses sequential plan+reason (not the grounded sequential approach) and doesn't use prefetch, fast_path, or async_writer. These are not yet backported.
+**Note (v0.8):** The API server now has full feature parity with `main.py`. All features — fast_path, prefetch, sparse activation, confidence-gated retry, world model, adaptive depth, and async writes — are active in the `/chat` endpoint.
 
 ---
 
@@ -470,6 +512,9 @@ See [Configuration Reference](#configuration-reference) section below.
 | R9 One token at a time | Session compression used full LLM call | `session._extractive_summary()` — TF-IDF, pure Python, zero LLM |
 | R10 Reasoning overkill | Reasoner fires on simple factual questions | `scheduler._needs_reasoning()` regex gate |
 | R11 KV fragmentation | Fixed context window per tier | `_adaptive_ctx()` fits window to actual prompt + budget |
+| R4 Most prompts don't need huge model | One model for all task complexity | `brain.think_fast()` routes to `MODEL_DEEP` for complex-level tasks |
+| R12 World model | No memory of current domain state | `world_model.py` — entities, facts, constraints persisted across turns |
+| R14 Adaptive reasoning depth | Fixed MAX_STEPS regardless of question | `adaptive_depth.py` — learns min steps per (category, complexity) |
 
 ---
 
@@ -495,6 +540,8 @@ Deep mode breakdown (max): reason(1) + plan(1) + exec steps(1–5, early-exit) +
 | `data/knowledge_graph.json` | JSON | Directed concept graph (nodes + edges) |
 | `data/sessions.json` | JSONL | Session identity history (one JSON per line) |
 | `data/sparse_stats.json` | JSON | Sparse activation EMA stats per (category, module) |
+| `data/adaptive_depth.json` | JSON | Adaptive depth EMA stats per (category, complexity_bucket) |
+| `data/world_model.json` | JSON | Persistent world model (entities, facts, constraints, domain) |
 | `logs/session_log.jsonl` | JSONL | Per-turn log: question, category, retry flag, timestamp |
 
 ---
@@ -508,6 +555,9 @@ Run with: `python main.py` or `aeromind` (if installed via pyproject.toml)
 | Any question | Full cognitive loop |
 | `help` | Show available commands |
 | `sparse report` | Print learned module effectiveness as JSON |
+| `depth report` | Print adaptive depth stats per category as JSON |
+| `world model` | Print current world model (entities, facts, constraints) |
+| `world reset` | Clear world model (start fresh domain) |
 | `sleep now` | Run memory consolidation immediately |
 | `cache stats` | Print exact + semantic cache hit rates as JSON |
 | `exit` / `quit` / `q` | Shutdown (flushes async writes first) |

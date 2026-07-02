@@ -1,0 +1,10 @@
+{
+  "general": {
+    "simple": {
+      "avg_steps": 1.265625,
+      "avg_conf": 75.78125,
+      "n": 3,
+      "skip_plan": true
+    }
+  }
+}

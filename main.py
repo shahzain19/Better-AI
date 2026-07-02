@@ -1,5 +1,5 @@
 """
-AeroMind — Main Cognitive Loop  (v0.7)
+AeroMind — Main Cognitive Loop  (v0.9)
 =======================================
 
 Research problems addressed — full map:
@@ -9,18 +9,25 @@ Research problems addressed — full map:
   P3  Token waste                ✓ adaptive output budget estimation
   P4  Retrieval too late         ✓ prefetch layer (all retrieval before LLM)
   P5  Hardware as infinite       ✓ async post-turn writes (fire-and-forget)
+  P5b Idle CPU / request ordering✓ request_queue.py — priority queue (passthrough for CLI)
   P6  Same pipeline for all      ✓ category-aware dynamic pipeline
   P7  Doesn't stop thinking      ✓ early-exit execution loop
   P8  Repeated requests          ✓ semantic response cache
   P9  Monolithic model           ✓ fast_path: arithmetic/time/KG with zero LLM
+  P11 Hybrid symbolic+neural     ✓ symbolic.py — AST solver, units, equations, dates
 
   R2  KV cache explosion         ✓ adaptive num_ctx from actual prompt length
   R3  Repeated prompt work       ✓ exact + semantic cache in brain.py
+  R4  Most prompts don't need huge model ✓ dynamic model routing in brain.py
   R5  Static inference           ✓ sparse activation + scheduler gate
-  R7  Context window waste       ✓ priority-ranked deterministic truncation
+  R6  Context window waste       ✓ relevance-scored sentence selection in context.py
+  R7  Context dedup              ✓ cross-section Jaccard dedup in context.py
   R9  One token at a time        ✓ session compression is now extractive (no LLM)
+  R9b Draft-then-refine          ✓ draft_refine.py — silent draft + coverage gate
   R10 Reasoning overkill         ✓ _needs_reasoning() gate in scheduler
   R11 KV fragmentation           ✓ adaptive ctx allocation (fits prompt exactly)
+  R12 World model (Tier 3)       ✓ world_model.py — persistent domain state
+  R14 Adaptive reasoning depth   ✓ adaptive_depth.py — learns min depth per category
 """
 
 import atexit
@@ -53,6 +60,11 @@ from memory.async_writer import submit as async_write, flush as flush_writes
 
 from tools.tool_router import run_tools_if_needed, _set_memory_refs
 
+from cognition.world_model import WorldModelManager
+from cognition.adaptive_depth import AdaptiveDepth
+from cognition.draft_refine import draft_then_refine, should_draft
+from cognition.request_queue import RequestQueue, estimate_priority
+
 
 # ── Singletons ────────────────────────────────────────────────────────────────
 _memory       = VectorMemory()
@@ -62,6 +74,9 @@ _context      = ContextManager()
 _sparse       = SparseActivation()
 _consolidator = MemoryConsolidation()
 _identity     = SessionIdentity()
+_world_model  = WorldModelManager()
+_adaptive_depth = AdaptiveDepth()
+_req_queue    = RequestQueue(passthrough=True)   # passthrough for CLI; API uses queue mode
 
 _set_memory_refs(_memory, _kg)
 _consolidator.start_background()
@@ -139,6 +154,11 @@ def run_aeromind(user_input: str) -> str:
     need_plan   = (plan["mode"] == "deep")
     need_reason = (plan["reasoning"] and budget["reasoning"])
 
+    # ── R14: Adaptive depth — can skip plan if history shows it's not needed ──
+    if need_plan and _adaptive_depth.should_skip_plan(plan["category"], user_input):
+        need_plan = False
+        cli.phase_done_extra("adaptive_depth: plan skipped (learned)")  if hasattr(cli, 'phase_done_extra') else None
+
     if need_reason:
         cli.phase("Reasoning")
         with cli.Spinner("decomposing…"):
@@ -157,10 +177,12 @@ def run_aeromind(user_input: str) -> str:
     exec_trace = ""
     if need_plan and task_plan:
         cli.phase("Executing")
-        exec_trace = run_execution_loop(user_input, task_plan)
+        # R14: Adaptive depth — cap max steps based on learned history
+        rec_steps = _adaptive_depth.recommend(plan["category"], user_input)
+        exec_trace = run_execution_loop(user_input, task_plan, max_steps_override=rec_steps)
         steps_done = exec_trace.count("✓")
         early      = "⚡" in exec_trace
-        cli.phase_done(f"{steps_done} steps" + (" early-exit" if early else ""))
+        cli.phase_done(f"{steps_done} steps" + (" early-exit" if early else "") + f" (budget={rec_steps})")
 
     # ══ 5b. Tool use (keyword-first) ══════════════════════════════════════════
     tool_results = run_tools_if_needed(
@@ -184,10 +206,14 @@ def run_aeromind(user_input: str) -> str:
         extras.append(f"TOOL RESULTS:\n{tool_results}")
     if exec_trace:
         extras.append(f"EXECUTION TRACE:\n{exec_trace[:600]}")
+    # R12: World model context — inject persistent domain state
+    world_ctx = _world_model.get_context()
+    if world_ctx:
+        extras.append(world_ctx)
     if extras:
         context = context + "\n\n" + "\n\n".join(extras)
 
-    # ══ 7. Final answer (streamed) ════════════════════════════════════════════
+    # ══ 7. Final answer (streamed, with draft-then-refine for complex) ════════
     cli.phase("Thinking")
     print()
 
@@ -199,7 +225,18 @@ def run_aeromind(user_input: str) -> str:
         f"OUTPUT BUDGET: {budget['max_tokens']} tokens\n\n"
         "ANSWER:"
     )
-    answer = think_fast(final_prompt, level=level)
+
+    # R9b: Draft-then-refine — for complex questions without an exec trace,
+    # generate a silent draft first and check coverage before streaming.
+    answer, draft_mode = draft_then_refine(
+        question=user_input,
+        context=context,
+        full_prompt=final_prompt,
+        level=level,
+        exec_trace=exec_trace,
+    )
+    if draft_mode != "full":
+        cli.phase_done(f"draft_mode={draft_mode}")
 
     # ══ 8. Post-processing (parallel, skipped for simple) ════════════════════
     critic_out     = ""
@@ -247,9 +284,11 @@ def run_aeromind(user_input: str) -> str:
     async_write(_memory.remember, memory_text)
     if plan["memory"]:
         async_write(_kg.learn, answer)
-    async_write(log_to_json, {"q": user_input, "cat": plan["category"], "retry": was_retried})
+    async_write(log_to_json, {"q": user_input, "cat": plan["category"], "retry": was_retried, "draft_mode": draft_mode})
+    # R12: Update world model in background
+    async_write(_world_model.update, user_input, answer, plan["category"])
 
-    # ══ Sparse + identity feedback (synchronous, cheap) ═══════════════════════
+    # ══ Sparse + identity + adaptive depth feedback (synchronous, cheap) ═══════
     confidence_score = _parse_confidence(confidence_out)
     active_mods = [
         m for m, active in [
@@ -266,6 +305,15 @@ def run_aeromind(user_input: str) -> str:
         category=plan["category"],
         confidence=confidence_score,
         topic=user_input[:60],
+    )
+    # R14: Record execution depth vs confidence for adaptive depth learning
+    steps_used = exec_trace.count("✓") if exec_trace else 0
+    _adaptive_depth.record(
+        category=plan["category"],
+        question=user_input,
+        steps_used=steps_used,
+        confidence=float(confidence_score),
+        retried=was_retried,
     )
 
     # ══ Stats footer ═══════════════════════════════════════════════════════════
@@ -311,13 +359,30 @@ def _repl() -> None:
         if user.lower() == "cache stats":
             import json; print(json.dumps(cache_stats(), indent=2))
             continue
+        if user.lower() == "world model":
+            import json; print(json.dumps(_world_model.dump(), indent=2))
+            continue
+        if user.lower() == "world reset":
+            _world_model.reset()
+            print(cli.grey("World model cleared."))
+            continue
+        if user.lower() == "depth report":
+            import json; print(json.dumps(_adaptive_depth.report(), indent=2))
+            continue
+        if user.lower() == "queue stats":
+            import json; print(json.dumps(_req_queue.stats(), indent=2))
+            continue
         if user.lower() == "help":
             print(cli.cyan("Commands:"))
             cmds = [
-                ("sparse report", "learned module effectiveness per category"),
-                ("sleep now",     "run memory consolidation now"),
-                ("cache stats",   "exact + semantic cache hit rates"),
-                ("exit / q",      "shutdown"),
+                ("sparse report",  "learned module effectiveness per category"),
+                ("sleep now",      "run memory consolidation now"),
+                ("cache stats",    "exact + semantic cache hit rates"),
+                ("world model",    "show persistent domain model (entities, facts)"),
+                ("world reset",    "clear world model (new project/domain)"),
+                ("depth report",   "adaptive reasoning depth stats per category"),
+                ("queue stats",    "request queue stats (priority distribution)"),
+                ("exit / q",       "shutdown"),
             ]
             for cmd, desc in cmds:
                 print(f"  {cli.bold(cmd):25s} {cli.grey(desc)}")
