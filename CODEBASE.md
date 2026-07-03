@@ -1,6 +1,6 @@
 # AeroMind — Full Codebase Reference
 
-**Version:** 0.9 (in-progress)
+**Version:** 0.9 (current)
 **Model:** Qwen2.5 1.5B via Ollama (local, CPU)
 **Stack:** Python 3.11+, ChromaDB, sentence-transformers, networkx, FastAPI
 
@@ -35,17 +35,18 @@ AeroMind is a local cognitive AI architecture designed around one principle: **i
 User Input
     │
     ├─► fast_path.py        Zero-LLM: symbolic solver → time → KG lookup
-    │       └─► symbolic.py     AST arithmetic, equations, units, dates, constraints
+    │       └─► symbolic.py     AST arithmetic, linear equations, unit conversion,
+    │                           date arithmetic, constraint checks, boolean expressions
     │
     ├─► router.py           Zero-LLM: keyword classifier → category
-    ├─► scheduler.py        Picks which modules to activate
+    ├─► scheduler.py        Picks which modules to activate (+ reasoning gate)
     ├─► request_queue.py    Priority-orders concurrent requests (fast before deep)
     ├─► token_budget.py     Estimates output tokens before generation
     │
     ├─► prefetch.py         Parallel: vector recall + KG + session (before LLM)
     │
-    ├─► reasoner.py         LLM: structured task decomposition
-    ├─► planner.py          LLM: numbered execution plan (uses reasoner output)
+    ├─► reasoner.py         LLM: structured task decomposition (5-point)
+    ├─► planner.py          LLM: numbered execution plan (grounded in reasoner output)
     ├─► executor_loop.py    LLM: step-by-step execution, early-exit, adaptive depth
     ├─► adaptive_depth.py   Zero-LLM: learns min steps per (category, complexity)
     ├─► tool_router.py      Keyword-first tool dispatch
@@ -64,7 +65,6 @@ User Input
     │
     └─► async_writer.py     Fire-and-forget: session, vector, KG, world model, log
 ```
-
 ### Fast path (arithmetic / time / KG definition)
 ```
 Input → fast_path.try_fast_answer() → answer returned, zero LLM calls
@@ -211,6 +211,72 @@ Returns `None` if no fast path applies → full pipeline runs.
 
 ---
 
+
+
+---
+
+#### `cognition/symbolic.py`
+Hybrid symbolic solver layer. Tier 3 implementation. Solves P11 (Hybrid Symbolic+Neural) and P9 (Monolithic Models).
+
+Called from `fast_path.try_fast_answer()` before any LLM path. Returns `(answer, solver_name)` or `None`.
+
+**Solvers (tried in order):**
+1. **Safe AST evaluator** — replaces the old `eval()`-based fast_path. Uses `ast.parse()` + a whitelist of safe ops/functions. Handles `^` → `**`, `×` → `*`, `÷` → `/`. Guards: division by zero, exponent > 1000, infinity/NaN → None.
+2. **Linear equation solver** — handles single-variable equations: `x + 3 = 7`, `2x = 10`, `4 + x = 9`, etc. Regex pattern matching against common forms.
+3. **Unit conversion** — 40+ unit pairs across length, mass, speed, data, temperature, time. Temperature handled as special cases (C↔F↔K). Normalises aliases (`kilometer` → `km`, etc.).
+4. **Date arithmetic** — calculates days between two dates. Parses multiple date formats; defaults to current year if no year supplied.
+5. **Constraint checker** — packing/capacity checks: `can 3 items of size 4 fit in a bag of size 10?` → `No — 3×4 = 12, capacity = 10 (120% used)`.
+6. **Boolean expression evaluator** — evaluates `true AND false OR true` style expressions using AST (not `eval()`). Supports `AND`, `OR`, `NOT`, `XOR`.
+
+**`try_symbolic(question)`** — main entry point. Returns `(answer: str, solver_name: str)` or `None`.
+**`safe_eval(expr)`** — safe float evaluator, exported for use in `tool_router._calculator`.
+
+---
+
+#### `cognition/draft_refine.py`
+Draft-then-refine for complex questions. Solves R9b. Only fires for `complex` level with no existing exec trace.
+
+**Algorithm:**
+1. Generates a short silent draft (~160 tokens, `internal` level) from a compressed prompt.
+2. Scores draft coverage using the same heuristic as `executor_loop._coverage_score()` (zero LLM).
+3. Three paths:
+   - **`draft_direct`** (coverage ≥ 0.75): draft is sufficient. Stream it directly via a short formatting call. Saves the full 1800-token streaming call.
+   - **`draft_prefix`** (coverage ≥ 0.50): draft is partially useful. Prepends it to the full prompt so the streaming call continues from the draft rather than from scratch.
+   - **`full`** (coverage < 0.50 or level ≠ complex or exec trace exists): draft discarded, full streaming call as normal.
+
+**`draft_then_refine(question, context, full_prompt, level, exec_trace)`** — main entry. Returns `(answer, mode)`.
+**`should_draft(level, exec_trace)`** — quick gate predicate.
+
+Why compute is saved: Case (a) replaces a ~1800-token streamed call with a ~160-token silent call (~11× reduction). Case (b) reduces token waste in the streaming call. Case (c) wastes only ~160 tokens (same cost as one critic/reasoner call).
+
+---
+
+#### `cognition/request_queue.py`
+Priority request queue. Solves R5 / the idle CPU + static pipeline problems for concurrent API usage.
+
+**Priority levels (lower = runs first):**
+| Level | Value | Signal |
+|---|---|---|
+| FAST | 0 | Arithmetic, time queries, short definitions |
+| SIMPLE | 1 | General/creative, ≤4 words |
+| MEDIUM | 2 | Science/explanation patterns |
+| DEEP | 3 | Engineering/coding, design/implement patterns |
+
+**`estimate_priority(question)`** — zero LLM, O(1) regex scan. Used to assign priority before any processing.
+
+**`RequestQueue(passthrough=True)`:**
+- `passthrough=True` (CLI default) — zero overhead, calls `fn` directly, no thread overhead.
+- `passthrough=False` (API default) — thread-safe priority heap with worker pool (2 workers by default).
+
+**Starvation prevention:** entries waiting > `MAX_WAIT_S` (10s) get promoted one priority level per wait period. Deep tasks can't starve forever.
+
+**`submit(fn, *args, question, priority)`** — enqueue or passthrough.
+**`submit_and_wait(..., timeout)`** — blocking version, used by the API server.
+**`stats()`** — returns queue depth, submitted/completed counts by priority, promotion count, avg wait ms.
+
+Persisted: no persistence — in-process only. Monitored via `GET /queue/stats` and `queue stats` CLI command.
+
+
 #### `cognition/reasoner.py`
 Structured task decomposition before answering.
 
@@ -327,7 +393,14 @@ Persisted to `data/adaptive_depth.json`.
 ---
 
 #### `cognition/context.py`
-Priority-ranked deterministic context assembly. Zero LLM calls. Replaced the old LLM compression approach.
+Priority-ranked deterministic context assembly with cross-section deduplication. Zero LLM calls. Replaces the old LLM compression approach. Solves R6 (context window waste) and R7 (context dedup).
+
+**Algorithm:**
+1. Tokenise question into content words (stop-word filtered).
+2. For each section, split into sentences, score by term overlap with question tokens (normalised by geometric mean of lengths).
+3. Greedily select highest-scoring sentences that fit within the section's char budget, restoring original sentence order.
+4. **Cross-section deduplication** — before final assembly, remove sentences from lower-priority sections that have Jaccard similarity ≥ 0.6 with any already-selected sentence. Handles the common case where vector memory, KG context, and session all repeat the same fact.
+5. Hard cap at `MAX_CONTEXT_CHARS` (2000), cutting at last newline.
 
 **Priority order (highest → lowest):**
 1. ANALYSIS (reasoning output) — 600 chars
@@ -335,7 +408,8 @@ Priority-ranked deterministic context assembly. Zero LLM calls. Replaced the old
 3. MEMORY (vector recall) — 400 chars
 4. SESSION — 300 chars
 
-`_truncate()` cuts at last sentence boundary within budget. Hard cap at `MAX_CONTEXT_CHARS` (2000), cutting at last newline.
+**Why this matters:** Every character costs KV-cache entries. Relevance scoring + dedup ensures those entries are spent on sentences most likely to affect the answer, not whatever happened to come first in the vector recall results.
+
 
 ---
 
@@ -482,6 +556,19 @@ FastAPI streaming REST interface.
 **Note (v0.8):** The API server now has full feature parity with `main.py`. All features — fast_path, prefetch, sparse activation, confidence-gated retry, world model, adaptive depth, and async writes — are active in the `/chat` endpoint.
 
 ---
+
+---
+
+### monitor.py
+
+Standalone stats dashboard. No inference required — reads data files directly.
+
+**Usage:**
+```bash
+python monitor.py              # single snapshot
+python monitor.py --watch      # refresh every 3s (Ctrl+C to stop)
+python monitor.py --json       # JSON output for scripts / dashboards
+
 
 ### config/
 
