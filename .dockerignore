@@ -1,0 +1,59 @@
+# ── Python cache ──────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# ── Virtual environment ────────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+ENV/
+
+# ── Runtime data — mounted as Docker volumes, not baked into the image ─────────
+# Keeping these out of the image means:
+#   1. Smaller image (no stale data)
+#   2. Fresh start controlled by volumes, not image rebuilds
+data/
+logs/
+
+# ── Secrets ───────────────────────────────────────────────────────────────────
+.env
+*.env
+
+# ── Dev / editor files ────────────────────────────────────────────────────────
+.git/
+.gitignore
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# ── Test artifacts ────────────────────────────────────────────────────────────
+tests/
+htmlcov/
+.coverage
+
+# ── Docs — not needed at runtime ──────────────────────────────────────────────
+*.md
+!README.md
+
+# ── Model weights — never bake these into the image ───────────────────────────
+*.bin
+*.gguf
+*.safetensors
+models/
+
+# ── Benchmarks — not needed at runtime ────────────────────────────────────────
+benchmarks/
+
+# ── Archive ───────────────────────────────────────────────────────────────────
+_archive/

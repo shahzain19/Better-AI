@@ -1,0 +1,126 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# AeroMind — Docker Compose
+#
+# Two services:
+#   ollama   — the model server (pulls and runs Qwen2.5 1.5B)
+#   aeromind — the Python API + cognitive pipeline
+#
+# Usage:
+#   Start everything:     docker compose up -d
+#   View logs:            docker compose logs -f
+#   Stop everything:      docker compose down
+#   Rebuild after changes:docker compose up -d --build
+#   Open CLI REPL:        docker compose exec aeromind python main.py
+#
+# First run will download the model (~1GB). Subsequent starts are instant.
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── Ollama — model server ───────────────────────────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: aeromind-ollama
+    restart: unless-stopped
+
+    # Volumes — model weights persist across container restarts.
+    # Without this, every `docker compose down` would re-download ~1GB.
+    volumes:
+      - ollama_data:/root/.ollama
+
+    # Ports — expose Ollama on host so you can also use it directly
+    # (e.g. curl http://localhost:11434/api/tags to list loaded models)
+    ports:
+      - "11434:11434"
+
+    # Health check — wait until Ollama is actually ready before AeroMind starts
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+    # GPU support — uncomment the lines below if your server has an NVIDIA GPU.
+    # This passes the GPU through to Ollama so inference runs on CUDA instead of CPU.
+    # Requires: nvidia-container-toolkit installed on the host.
+    #
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # ── Model pull — runs once to download the model into the ollama volume ─────
+  # This is a one-shot service: it starts, pulls the model, then exits.
+  # On subsequent `docker compose up` it won't run again (container already exited cleanly).
+  ollama-pull:
+    image: ollama/ollama:latest
+    container_name: aeromind-ollama-pull
+    restart: "no"
+    depends_on:
+      ollama:
+        condition: service_healthy
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    # Pull the model. Change "qwen2.5:1.5b" here if you want a different model.
+    # For GPU deployments consider: qwen2.5:7b or qwen2.5:14b
+    entrypoint: ["ollama", "pull", "qwen2.5:1.5b"]
+
+  # ── AeroMind — the Python application ──────────────────────────────────────
+  aeromind:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aeromind-app
+    restart: unless-stopped
+
+    depends_on:
+      ollama:
+        condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
+
+    environment:
+      # Point the ollama Python SDK at the ollama service on the Docker network.
+      # "ollama" resolves to the ollama container's IP automatically.
+      - OLLAMA_HOST=http://ollama:11434
+
+      # Optional overrides — these all have defaults in config/settings.py
+      # Uncomment and edit to change behaviour without rebuilding:
+      # - AEROMIND_MODEL=qwen2.5:1.5b
+      # - AEROMIND_NUM_THREADS=4
+      # - AEROMIND_CONFIDENCE_THRESHOLD=55
+
+    ports:
+      # Host port 8000 → container port 8000
+      # Access the API at http://localhost:8000
+      - "8000:8000"
+
+    volumes:
+      # Persist memory, knowledge graph, sessions, and logs across restarts.
+      # Without these volumes, AeroMind forgets everything on `docker compose down`.
+      - aeromind_data:/app/data
+      - aeromind_logs:/app/logs
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+# ── Named volumes ─────────────────────────────────────────────────────────────
+# Docker manages these on disk. They survive container restarts and rebuilds.
+# To wipe everything and start fresh: docker compose down -v
+volumes:
+  ollama_data:
+    name: aeromind-ollama-weights
+  aeromind_data:
+    name: aeromind-app-data
+  aeromind_logs:
+    name: aeromind-app-logs
