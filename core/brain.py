@@ -1,5 +1,5 @@
 """
-core/brain.py — Inference engine (v0.7)
+core/brain.py — Inference engine (v0.9)
 
 Optimisation stack:
   1. Exact prompt cache (SHA-256, whitespace-normalised)
@@ -22,6 +22,18 @@ Optimisation stack:
      → Solves Research Problem R4 (most prompts don't need a huge model)
         by applying the inverse: hard problems can use a bigger model when
         one is available, while simple/internal calls stay on the fast model.
+  9. KV prefix pinning via num_keep (v0.9)
+     → The system prompt tokens are pinned in the KV cache and never evicted.
+     → When the context window shifts between turns, the model doesn't
+        re-encode the system prompt from scratch every call.
+     → Solves Research Problem R11 (KV fragmentation) at the software level.
+ 10. Memory layout options: use_mmap, use_mlock, numa (v0.9)
+     → use_mmap: OS memory-maps weight file instead of loading it all upfront.
+        Reduces startup time; OS page cache handles weight eviction.
+     → use_mlock: locks weights in physical RAM, prevents paging to swap.
+        Eliminates page-fault stalls mid-inference.
+     → numa: NUMA-aware allocation for multi-socket machines.
+     → Solves Research Problem R1 (memory bandwidth) at the software layer.
 """
 
 import hashlib
@@ -37,6 +49,7 @@ from config.settings import (
     EMBED_MODEL,
     SEMANTIC_CACHE_THRESHOLD,
     SEMANTIC_CACHE_MAX_ENTRIES,
+    NUM_KEEP, USE_MMAP, USE_MLOCK, NUMA,
 )
 
 # ── Exact-match cache ─────────────────────────────────────────────────────────
@@ -166,6 +179,13 @@ def _call(
         "keep_alive":  KEEP_ALIVE,
         "num_predict": NUM_PREDICT.get(level, 192),
         "num_ctx":     ctx,
+        # R11: pin system-prompt tokens in KV cache — never re-encoded on shift
+        "num_keep":    NUM_KEEP,
+        # R1: memory layout hints — mmap avoids full upfront load, mlock
+        # prevents swap stalls, numa helps multi-socket machines
+        "use_mmap":    USE_MMAP,
+        "use_mlock":   USE_MLOCK,
+        "numa":        NUMA,
     }
 
     if stream:

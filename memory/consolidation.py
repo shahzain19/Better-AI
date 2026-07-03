@@ -94,7 +94,7 @@ class MemoryConsolidation:
     # ── Pass 1: Deduplication ─────────────────────────────────────────────────
 
     def _deduplicate(self) -> int:
-        results = self.collection.get(include=["embeddings", "documents", "ids"])
+        results = self.collection.get(include=["embeddings", "documents"])
         ids      = results["ids"]
         docs     = results["documents"]
         embeds   = [np.array(e) for e in results["embeddings"]]
@@ -144,7 +144,7 @@ class MemoryConsolidation:
 
     def _prune(self) -> int:
         """Delete entries with explicit low-confidence markers."""
-        results  = self.collection.get(include=["documents", "ids"])
+        results  = self.collection.get(include=["documents"])
         ids      = results["ids"]
         docs     = results["documents"]
 

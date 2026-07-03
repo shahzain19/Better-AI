@@ -1,5 +1,5 @@
 """
-AeroMind Configuration — v0.6
+AeroMind Configuration — v0.9
 Central place for all tunable constants.
 """
 
@@ -28,6 +28,45 @@ NUM_CTX = {
     "complex": 4096,
     "internal": 512,
 }
+
+# ── KV Cache prefix pinning — Research Problem R11 (KV Fragmentation) ────────
+# num_keep: number of tokens from the START of the prompt to pin in the KV
+# cache and never evict. This covers the system prompt tokens so they are
+# never re-computed when the context window shifts.
+# The system prompt for AeroMind is ~25 tokens; 32 gives a safe margin.
+# Set to 0 to disable (default Ollama behaviour).
+NUM_KEEP = 32
+
+# ── Memory layout — Research Problem R1 (Memory Bandwidth) ───────────────────
+# use_mmap: let the OS memory-map the model weights file instead of loading
+# the entire file into RAM upfront. On CPU inference this reduces startup
+# time and allows the OS page cache to handle weight eviction intelligently.
+# Recommended: True for machines with limited RAM.
+USE_MMAP  = True
+
+# use_mlock: lock model weights into physical RAM after loading so the OS
+# never pages them to swap. Eliminates page-fault stalls during inference.
+# Recommended: True if you have enough free RAM for the full model.
+# Set to False on low-memory machines to avoid OOM.
+USE_MLOCK = False
+
+# numa: hint to Ollama to use NUMA-aware memory allocation.
+# Useful on multi-socket servers where cross-socket memory access is slow.
+# Safe to leave False on single-socket desktops/laptops.
+NUMA = False
+
+# ── Weight quantization — Research Problem R12 (Weight Loading) ───────────────
+# Quantization is selected via the MODEL_FAST / MODEL_DEEP tag at the Ollama
+# level (e.g. "qwen2.5:1.5b-q4_k_m" vs "qwen2.5:1.5b-q8_0").
+# The setting below documents the expected quant level so brain.py can log
+# it in cache_stats() for monitoring. No runtime effect — change via model tag.
+#
+# Common options:
+#   q4_k_m  — 4-bit, good quality/speed tradeoff on CPU  (recommended)
+#   q5_k_m  — 5-bit, better quality, ~25% more memory bandwidth
+#   q8_0    — 8-bit, near-FP16 quality, 2× the bandwidth of q4
+#   f16     — full FP16, highest quality, highest bandwidth cost
+MODEL_QUANT = "q4_k_m"   # informational — matches the tag in MODEL_FAST
 
 # ── Token budgets (injected into final prompt as a soft hint) ─────────────────
 TOKENS_SIMPLE  = 250

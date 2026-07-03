@@ -25,9 +25,11 @@ Research problems addressed — full map:
   R9  One token at a time        ✓ session compression is now extractive (no LLM)
   R9b Draft-then-refine          ✓ draft_refine.py — silent draft + coverage gate
   R10 Reasoning overkill         ✓ _needs_reasoning() gate in scheduler
-  R11 KV fragmentation           ✓ adaptive ctx allocation (fits prompt exactly)
+  R11 KV fragmentation           ✓ adaptive ctx allocation (fits prompt exactly) + num_keep prefix pinning
   R12 World model (Tier 3)       ✓ world_model.py — persistent domain state
+  R13 Memory bandwidth (R1)      ✓ use_mmap / use_mlock / numa options wired into every Ollama call
   R14 Adaptive reasoning depth   ✓ adaptive_depth.py — learns min depth per category
+  R15 Weight loading (R12)       ✓ MODEL_QUANT documents quant tier; use_mmap reduces load cost
 """
 
 import atexit

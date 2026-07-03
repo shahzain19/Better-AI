@@ -1,10 +1,16 @@
 {
   "general": {
     "simple": {
-      "avg_steps": 0.94921875,
-      "avg_conf": 76.8359375,
-      "n": 4,
+      "avg_steps": 0.09502905607223511,
+      "avg_conf": 79.68323647975922,
+      "n": 12,
       "skip_plan": true
+    },
+    "medium": {
+      "avg_steps": 1.6875,
+      "avg_conf": 74.375,
+      "n": 2,
+      "skip_plan": false
     }
   }
 }
